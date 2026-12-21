@@ -1,0 +1,66 @@
+name: Release Obsidian Plugin
+
+on:
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Build, attest & release Obsidian assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies (locked)
+        run: npm ci
+
+      - name: Verify manifest, versions & TypeScript types
+        run: |
+          VER="$(node -p "JSON.parse(require('fs').readFileSync('manifest.json','utf8')).version")"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "${VER}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} != manifest.json version ${VER}" >&2
+            exit 1
+          fi
+          npm run typecheck
+
+      - name: Build deterministic main.js
+        run: npm run build
+
+      - name: Attest build provenance (SLSA) for release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            main.js
+            manifest.json
+            styles.css
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" main.js manifest.json styles.css -R "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "$TAG" main.js manifest.json styles.css \
+              -R "${GITHUB_REPOSITORY}" \
+              --title "$TAG" \
+              --notes "Interleaf for Obsidian **${TAG}** (reproducibly built & attested from [`dpshde/interleaf@v${TAG}`](https://github.com/dpshde/interleaf/releases/tag/v${TAG}))."
+          fi

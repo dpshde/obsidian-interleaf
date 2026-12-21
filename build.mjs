@@ -7,9 +7,16 @@ import esbuild from "esbuild";
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const wasmSrcPath = path.join(DIR, "node_modules/interleaf/interleaf_wasm.wasm");
 if (!fs.existsSync(wasmSrcPath)) {
-  throw new Error("Missing node_modules/interleaf/interleaf_wasm.wasm — run npm install first.");
+  throw new Error("Missing node_modules/interleaf/interleaf_wasm.wasm — run npm ci first.");
 }
-const wasmGzB64 = zlib.gzipSync(fs.readFileSync(wasmSrcPath), { level: 9 }).toString("base64");
+const wasmGz = zlib.gzipSync(fs.readFileSync(wasmSrcPath), { level: 9 });
+// Zero gzip mtime (bytes 4..7) & OS byte (byte 9) for cross-OS byte-for-byte reproducibility
+wasmGz[4] = 0;
+wasmGz[5] = 0;
+wasmGz[6] = 0;
+wasmGz[7] = 0;
+wasmGz[9] = 0xff;
+const wasmGzB64 = wasmGz.toString("base64");
 
 const outFile = path.join(DIR, "main.js");
 await esbuild.build({
