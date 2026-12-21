@@ -1,0 +1,43 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+import esbuild from "esbuild";
+
+const DIR = path.dirname(fileURLToPath(import.meta.url));
+const wasmSrcPath = path.join(DIR, "node_modules/interleaf/interleaf_wasm.wasm");
+if (!fs.existsSync(wasmSrcPath)) {
+  throw new Error("Missing node_modules/interleaf/interleaf_wasm.wasm — run npm install first.");
+}
+const wasmGzB64 = zlib.gzipSync(fs.readFileSync(wasmSrcPath), { level: 9 }).toString("base64");
+
+const outFile = path.join(DIR, "main.js");
+await esbuild.build({
+  entryPoints: [path.join(DIR, "src/main.ts")],
+  bundle: true,
+  platform: "browser",
+  format: "cjs",
+  target: "es2022",
+  minify: true,
+  external: [
+    "obsidian",
+    "@codemirror/autocomplete",
+    "@codemirror/commands",
+    "@codemirror/language",
+    "@codemirror/lint",
+    "@codemirror/search",
+    "@codemirror/state",
+    "@codemirror/view",
+  ],
+  outfile: outFile,
+});
+
+const rawBundle = fs.readFileSync(outFile, "utf8").replace(/\bimport\.meta\?\.\s*env\b/g, "undefined");
+if (/\bimport\.meta\b/.test(rawBundle)) {
+  throw new Error(`Unexpected import.meta remaining in CJS bundle ${outFile}`);
+}
+const finalBundle = `const __INTERLEAF_WASM_GZ_B64__=${JSON.stringify(wasmGzB64)};\n${rawBundle}`;
+fs.writeFileSync(outFile, finalBundle, "utf8");
+console.log(
+  `Built Interleaf for Obsidian -> main.js (${(Buffer.byteLength(finalBundle) / 1024).toFixed(0)} KB incl. embedded WASM)`,
+);

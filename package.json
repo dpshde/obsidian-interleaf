@@ -1,0 +1,23 @@
+{
+  "name": "obsidian-interleaf",
+  "version": "0.4.2",
+  "description": "View, navigate, edit, and optionally sync .leaf Bible study annotations (highlights, margin notes, cross-references, chains, rules, and reading logs).",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dpshde/interleaf.git",
+    "directory": "editors/obsidian"
+  },
+  "scripts": {
+    "build": "node ./build.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "interleaf": "0.4.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.3"
+  }
+}
