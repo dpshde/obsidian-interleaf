@@ -9,13 +9,16 @@ import {
   type WorkspaceLeaf,
 } from "obsidian";
 import type { InterleafEngine } from "interleaf";
+import { loadBsbCorpus, type BsbCorpus } from "./bsb-usfm.js";
 import { createNewLeafSource, loadSharedEngine } from "./engine.js";
 import { createInitialNavState, renderCanonPreview } from "./canon-preview.js";
 import { LEAF_VIEW_TYPE, LeafFileView, type LeafViewHost } from "./leaf-view.js";
 import { RemoteSyncManager } from "./remote-sync.js";
 import {
+  formatAuthKindLabel,
   normalizeSyncedVaultPath,
   type RemoteSyncConfig,
+  type RemoteSyncMode,
   type RemoteSyncStateSnapshot,
 } from "./remote-sync-core.js";
 import {
@@ -28,6 +31,8 @@ import {
 export default class InterleafPlugin extends Plugin implements LeafViewHost {
   settings: InterleafSettings = { ...DEFAULT_SETTINGS };
   private enginePromise: Promise<InterleafEngine> | null = null;
+  private bsbPromise: Promise<BsbCorpus> | null = null;
+  private bsbCorpusLoadedIntoWasm = false;
   private remoteSync!: RemoteSyncManager;
   private statusBarEl: HTMLElement | null = null;
 
@@ -39,6 +44,29 @@ export default class InterleafPlugin extends Plugin implements LeafViewHost {
       });
     }
     return this.enginePromise;
+  }
+
+  ensureBsbCorpus(): Promise<BsbCorpus> {
+    if (!this.bsbPromise) {
+      this.bsbPromise = loadBsbCorpus()
+        .then(async (corpus) => {
+          if (!this.bsbCorpusLoadedIntoWasm) {
+            try {
+              const engine = await this.ensureEngine();
+              engine.loadCorpus(corpus.toWasmCorpusTsv());
+              this.bsbCorpusLoadedIntoWasm = true;
+            } catch {
+              // Non-fatal: Scripture rendering works even if corpus index load fails
+            }
+          }
+          return corpus;
+        })
+        .catch((err) => {
+          this.bsbPromise = null;
+          throw err;
+        });
+    }
+    return this.bsbPromise;
   }
 
   async saveSettings(): Promise<void> {
@@ -155,6 +183,30 @@ export default class InterleafPlugin extends Plugin implements LeafViewHost {
     });
 
     this.addCommand({
+      id: "toggle-split-view",
+      name: "Toggle .leaf Dual view (Scripture + Source)",
+      icon: "columns",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(LeafFileView);
+        if (!view) return false;
+        if (!checking) view.toggleSplitView();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "open-query-creator",
+      name: "Open .leaf Query Creator",
+      icon: "search",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(LeafFileView);
+        if (!view) return false;
+        if (!checking) view.openQueryCreator();
+        return true;
+      },
+    });
+
+    this.addCommand({
       id: "toggle-view-mode",
       name: "Toggle .leaf Reading view / Source mode",
       icon: "book-open",
@@ -167,12 +219,36 @@ export default class InterleafPlugin extends Plugin implements LeafViewHost {
     });
 
     this.addCommand({
+      id: "duplicate-leaf-copy",
+      name: "Duplicate .leaf to editable local copy",
+      icon: "files",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(LeafFileView);
+        if (!view) return false;
+        if (!checking) void view.duplicateToLocalCopy();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "copy-leaf-source",
+      name: "Copy .leaf source",
+      icon: "copy",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(LeafFileView);
+        if (!view) return false;
+        if (!checking) void view.copySourceToClipboard();
+        return true;
+      },
+    });
+
+    this.addCommand({
       id: "format-leaf",
       name: "Format active .leaf file",
       icon: "wand-2",
       checkCallback: (checking) => {
         const view = this.app.workspace.getActiveViewOfType(LeafFileView);
-        if (!view) return false;
+        if (!view || view.isReadOnly()) return false;
         if (!checking) void view.formatDocument();
         return true;
       },
@@ -209,7 +285,9 @@ export default class InterleafPlugin extends Plugin implements LeafViewHost {
     await this.remoteSync.startOAuthSignIn();
   }
 
-  async connectRemoteWithToken(token: string): Promise<{ ok: boolean; error?: string }> {
+  async connectRemoteWithToken(
+    token: string,
+  ): Promise<{ ok: boolean; mode?: RemoteSyncMode; canWrite?: boolean; error?: string }> {
     return this.remoteSync.connectWithToken(token);
   }
 
@@ -292,9 +370,11 @@ export default class InterleafPlugin extends Plugin implements LeafViewHost {
               ? "Sync error"
               : "Paused";
     this.statusBarEl.setText(`Interleaf · ${stateText}`);
+    const via = formatAuthKindLabel(snap.authKind, snap.canWrite);
+    const viaSuffix = via ? ` via ${via}` : "";
     const title = snap.lastError
       ? `Interleaf remote sync error: ${snap.lastError} (click to retry)`
-      : `Interleaf synced with ${snap.origin} (${snap.vaultPath}, rev #${snap.rev}) — click to sync`;
+      : `Interleaf synced with ${snap.origin}${viaSuffix} (${snap.vaultPath}, rev #${snap.rev}) — click to sync`;
     this.statusBarEl.setAttribute("aria-label", title);
     this.statusBarEl.setAttribute("title", title);
   }

@@ -10,12 +10,15 @@ import type { InterleafEngine } from "interleaf";
 import {
   OBSIDIAN_OAUTH_CLIENT_ID,
   OBSIDIAN_OAUTH_REDIRECT_URI,
+  OBSIDIAN_OAUTH_SCOPES,
   buildObsidianAuthorizeUrl,
   normalizeLineEndings,
   normalizeRemoteOrigin,
   normalizeSyncedVaultPath,
   parseEtagRev,
   reconcileRemoteLeafText,
+  resolveSyncModeForScopes,
+  scopesAllowWrite,
   type ReconcileLeafDecision,
   type RemoteSyncConfig,
   type RemoteSyncMode,
@@ -57,6 +60,8 @@ interface SyncRuntime {
   baseCache: string | null | undefined;
   pendingPkce: PendingPkce | null;
   refreshing: boolean;
+  reconnecting: boolean;
+  resumeBound: boolean;
   destroyed: boolean;
 }
 
@@ -131,7 +136,21 @@ export class RemoteSyncManager {
     baseCache: undefined,
     pendingPkce: null,
     refreshing: false,
+    reconnecting: false,
+    resumeBound: false,
     destroyed: false,
+  };
+
+  private readonly onAppResume = (): void => {
+    if (this.rt.destroyed) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    const cfg = this.host.getRemoteSyncConfig();
+    if (!cfg.accessToken || cfg.mode === "off") return;
+    void this.pullNow(true, true);
+    if (!this.rt.ws || this.rt.ws.readyState === WebSocket.CLOSED) {
+      this.rt.backoffMs = 1000;
+      this.openPokeSocket();
+    }
   };
 
   constructor(host: RemoteSyncHost) {
@@ -149,6 +168,8 @@ export class RemoteSyncManager {
       phase: this.rt.phase,
       connected: Boolean(cfg.accessToken),
       mode: cfg.mode,
+      authKind: cfg.authKind,
+      canWrite: scopesAllowWrite(cfg.scopes),
       userName: cfg.userName || (cfg.userId ? "Personal" : ""),
       rev: cfg.lastRev,
       vaultPath: cfg.vaultPath,
@@ -222,25 +243,50 @@ export class RemoteSyncManager {
 
   async clearBaseSource(): Promise<void> {
     await this.writeBase(null);
+    this.emit();
+  }
+
+  private bindResumeListeners(): void {
+    if (this.rt.resumeBound || typeof window === "undefined") return;
+    this.rt.resumeBound = true;
+    window.addEventListener("focus", this.onAppResume);
+    window.addEventListener("online", this.onAppResume);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", this.onAppResume);
+    }
+  }
+
+  private unbindResumeListeners(): void {
+    if (!this.rt.resumeBound || typeof window === "undefined") return;
+    this.rt.resumeBound = false;
+    window.removeEventListener("focus", this.onAppResume);
+    window.removeEventListener("online", this.onAppResume);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.onAppResume);
+    }
   }
 
   start(): void {
     if (this.rt.destroyed) return;
     const cfg = this.host.getRemoteSyncConfig();
     if (!cfg.accessToken || cfg.mode === "off") {
+      this.unbindResumeListeners();
       this.closeSocket(true);
       return;
     }
+    this.bindResumeListeners();
     this.openPokeSocket();
   }
 
   restart(): void {
     this.closeSocket(false);
     this.start();
+    this.emit();
   }
 
   destroy(): void {
     this.rt.destroyed = true;
+    this.unbindResumeListeners();
     this.closeSocket(false);
     this.listeners.clear();
   }
@@ -347,6 +393,7 @@ export class RemoteSyncManager {
         access_token?: string;
         refresh_token?: string;
         expires_in?: number;
+        scope?: string;
         user?: { id?: string; name?: string };
         error?: string;
         error_description?: string;
@@ -359,8 +406,12 @@ export class RemoteSyncManager {
       }
 
       const prev = this.host.getRemoteSyncConfig();
+      const grantedScopes =
+        typeof data.scope === "string" && data.scope.trim()
+          ? data.scope.trim().split(/\s+/).filter(Boolean)
+          : OBSIDIAN_OAUTH_SCOPES.split(/\s+/);
       await this.host.updateRemoteSyncConfig({
-        mode: prev.mode === "off" ? "two-way" : prev.mode,
+        mode: resolveSyncModeForScopes(prev.mode, grantedScopes),
         origin: pending.origin,
         accessToken: data.access_token,
         refreshToken: typeof data.refresh_token === "string" ? data.refresh_token : "",
@@ -368,6 +419,7 @@ export class RemoteSyncManager {
         userId: data.user.id,
         userName: data.user.name?.trim() || "Personal",
         authKind: "oauth",
+        scopes: grantedScopes,
         lastRev: 0,
       });
       await this.writeBase(null);
@@ -382,9 +434,11 @@ export class RemoteSyncManager {
     }
   }
 
-  async connectWithToken(rawToken: string): Promise<{ ok: boolean; error?: string }> {
+  async connectWithToken(
+    rawToken: string,
+  ): Promise<{ ok: boolean; mode?: RemoteSyncMode; canWrite?: boolean; error?: string }> {
     const token = rawToken.trim();
-    if (!token) return { ok: false, error: "Paste a Personal Access Token (sv2.*) first." };
+    if (!token) return { ok: false, error: "Paste an Interleaf API key (sv2.*) first." };
     const cfg = this.host.getRemoteSyncConfig();
     const origin = normalizeRemoteOrigin(cfg.origin);
     this.transition("connecting");
@@ -401,7 +455,7 @@ export class RemoteSyncManager {
         throw: false,
       });
       if (res.status === 401 || res.status === 403) {
-        const msg = "Token rejected (expired or missing read scope).";
+        const msg = "API key rejected (expired, revoked, or missing read scope).";
         this.transition("error", msg);
         return { ok: false, error: msg };
       }
@@ -413,9 +467,12 @@ export class RemoteSyncManager {
       const remoteSource = res.text;
       const rev = parseEtagRev(getHeader(res.headers, "etag"));
       const profile = await this.fetchProfile(origin, token);
+      const scopes = profile?.scopes ?? [];
+      const canWrite = scopesAllowWrite(scopes);
+      const mode = resolveSyncModeForScopes(cfg.mode, scopes);
 
       await this.host.updateRemoteSyncConfig({
-        mode: cfg.mode === "off" ? "two-way" : cfg.mode,
+        mode,
         origin,
         accessToken: token,
         refreshToken: "",
@@ -423,12 +480,13 @@ export class RemoteSyncManager {
         userId: profile?.id || "personal",
         userName: profile?.name || "Personal",
         authKind: "pat",
+        scopes,
         lastRev: 0,
       });
       await this.writeBase(null);
       await this.enqueue(() => this.reconcileAndMaybePush(remoteSource, rev));
       this.restart();
-      return { ok: true };
+      return { ok: true, mode, canWrite };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Network error connecting to sync server.";
       this.transition("error", msg);
@@ -439,7 +497,7 @@ export class RemoteSyncManager {
   private async fetchProfile(
     origin: string,
     token: string,
-  ): Promise<{ id: string; name: string } | null> {
+  ): Promise<{ id: string; name: string; scopes: string[] } | null> {
     try {
       const res = await requestUrl({
         url: `${origin}/auth/me?profile=1`,
@@ -452,10 +510,18 @@ export class RemoteSyncManager {
         throw: false,
       });
       if (!isOkStatus(res.status)) return null;
-      const data = parseJsonBody<{ user?: { id?: string; name?: string | null } }>(res);
+      const data = parseJsonBody<{
+        user?: { id?: string; name?: string | null };
+        scopes?: unknown;
+      }>(res);
       const id = data?.user?.id?.trim() || "";
       const name = data?.user?.name?.trim() || "";
-      return id || name ? { id: id || "personal", name: name || "Personal" } : null;
+      const scopes = Array.isArray(data?.scopes)
+        ? data.scopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
+      return id || name || scopes.length > 0
+        ? { id: id || "personal", name: name || "Personal", scopes }
+        : null;
     } catch {
       return null;
     }
@@ -463,6 +529,7 @@ export class RemoteSyncManager {
 
   async signOut(): Promise<void> {
     const cfg = this.host.getRemoteSyncConfig();
+    this.unbindResumeListeners();
     this.closeSocket(true);
     if (cfg.accessToken && cfg.authKind === "oauth") {
       try {
@@ -485,6 +552,7 @@ export class RemoteSyncManager {
       userId: "",
       userName: "",
       authKind: "",
+      scopes: [],
       lastRev: 0,
     });
     this.rt.lastSyncedAt = null;
@@ -546,7 +614,9 @@ export class RemoteSyncManager {
       if (!isOkStatus(res.status)) {
         const msg =
           res.status === 401
-            ? "route.bible session expired. Sign in again from Interleaf settings."
+            ? cfg.authKind === "pat"
+              ? "API key expired or revoked. Paste a new API key or sign in with route.bible in Interleaf settings."
+              : "route.bible session expired. Sign in again from Interleaf settings."
             : `Pull failed (HTTP ${res.status}).`;
         this.transition("error", msg);
         if (!silent) new Notice(msg);
@@ -656,8 +726,11 @@ export class RemoteSyncManager {
 
     ws.onopen = () => {
       if (this.rt.ws !== ws) return;
+      const wasReconnecting = this.rt.reconnecting;
+      this.rt.reconnecting = false;
       this.rt.backoffMs = 1000;
       this.transition("live");
+      if (wasReconnecting) void this.pullNow(true, true);
     };
 
     ws.onmessage = (event) => {
@@ -687,6 +760,7 @@ export class RemoteSyncManager {
         void this.handleUnauthorized();
         return;
       }
+      this.rt.reconnecting = true;
       this.transition("reconnecting");
       const delay = this.rt.backoffMs;
       this.rt.backoffMs = Math.min(this.rt.backoffMs * 2, 15_000);
@@ -708,7 +782,11 @@ export class RemoteSyncManager {
       return;
     }
     this.closeSocket(false);
-    const msg = "route.bible session expired. Sign in again from Interleaf settings.";
+    const cfg = this.host.getRemoteSyncConfig();
+    const msg =
+      cfg.authKind === "pat"
+        ? "API key expired or revoked. Paste a new API key or sign in with route.bible in Interleaf settings."
+        : "route.bible session expired. Sign in again from Interleaf settings.";
     this.transition("error", msg);
     new Notice(msg);
   }
@@ -814,6 +892,13 @@ export class RemoteSyncManager {
   ): Promise<boolean> {
     const cfg = this.host.getRemoteSyncConfig();
     if (!cfg.accessToken || cfg.mode !== "two-way" || !source.trim()) return true;
+    if (!scopesAllowWrite(cfg.scopes)) {
+      const msg =
+        "This API key is read-only. Switch Sync mode to Pull only, use a Write API key, or sign in with route.bible OAuth.";
+      this.transition("error", msg);
+      new Notice(`Interleaf sync: ${msg}`);
+      return false;
+    }
     if (baseSource !== null && normalizeLineEndings(source) === normalizeLineEndings(baseSource)) {
       return true;
     }
@@ -891,7 +976,10 @@ export class RemoteSyncManager {
         this.restoreIdlePhase();
         ok = true;
       } else {
-        const msg = data.error || `Push failed (HTTP ${res.status}).`;
+        const msg =
+          res.status === 403
+            ? "This API key lacks write permission. Use Pull only, a Write API key, or route.bible OAuth."
+            : data.error || `Push failed (HTTP ${res.status}).`;
         this.transition("error", msg);
         new Notice(`Interleaf sync: ${msg}`);
       }

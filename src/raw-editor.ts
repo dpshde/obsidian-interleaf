@@ -68,6 +68,7 @@ interface StyledSpan {
   readonly from: number;
   readonly to: number;
   readonly cls: string;
+  readonly ref?: string;
 }
 
 export interface RawLeafEditorOptions {
@@ -75,9 +76,11 @@ export interface RawLeafEditorOptions {
   readonly initialValue: string;
   readonly readableLineLength: boolean;
   readonly showLineNumbers?: boolean;
+  readonly readOnly?: boolean;
   readonly getEngine: () => InterleafEngine | null;
   readonly getActor: () => string;
   readonly onChange: (nextValue: string) => void;
+  readonly onRefClick?: (canonicalRef: string, ev: MouseEvent) => void;
 }
 
 function mapCompletionType(kind: string): string {
@@ -132,9 +135,15 @@ function tokenizeRichNoteBody(line: string, engine: InterleafEngine): StyledSpan
 
     if (m[1]) {
       const inner = tok.slice(2, -2).trim();
-      if (engine.parseRef(inner)) {
+      const parsed = engine.parseRef(inner);
+      if (parsed) {
         spans.push({ from: start, to: start + 2, cls: "il-tok-bracket" });
-        spans.push({ from: start + 2, to: end - 2, cls: "il-tok-ref" });
+        spans.push({
+          from: start + 2,
+          to: end - 2,
+          cls: "il-tok-ref il-cm-ref-link",
+          ref: parsed.canonical,
+        });
         spans.push({ from: end - 2, to: end, cls: "il-tok-bracket" });
       }
     } else if (m[2]) {
@@ -177,9 +186,15 @@ function pushStringSpans(
     const tokStart = start + m.index;
     const tok = m[0];
     const tokEnd = tokStart + tok.length;
-    if (m[1] && engine.parseRef(tok.slice(2, -2).trim())) {
+    const parsedRef = m[1] ? engine.parseRef(tok.slice(2, -2).trim()) : null;
+    if (parsedRef) {
       spans.push({ from: tokStart, to: tokStart + 2, cls: "il-tok-bracket" });
-      spans.push({ from: tokStart + 2, to: tokEnd - 2, cls: "il-tok-ref" });
+      spans.push({
+        from: tokStart + 2,
+        to: tokEnd - 2,
+        cls: "il-tok-ref il-cm-ref-link",
+        ref: parsedRef.canonical,
+      });
       spans.push({ from: tokEnd - 2, to: tokEnd, cls: "il-tok-bracket" });
     } else if (m[2]) {
       spans.push({ from: tokStart, to: tokEnd, cls: "il-tok-strongs" });
@@ -259,6 +274,19 @@ function buildLineSpansFromTokens(
       } else if (isWhereLine && WHERE_FIELDS.has(lower)) {
         spans.push({ from: start, to: end, cls: "il-tok-field" });
       }
+      prevNonSpace = lower;
+      continue;
+    }
+
+    if (tok.kind === "anchor" || tok.kind === "ref") {
+      const rawRef = tok.kind === "anchor" ? tok.text.replace(/^@/, "") : tok.text;
+      const parsedRef = engine.parseRef(rawRef);
+      spans.push({
+        from: start,
+        to: end,
+        cls: parsedRef ? `il-tok-${tok.kind} il-cm-ref-link` : `il-tok-${tok.kind}`,
+        ref: parsedRef?.canonical,
+      });
       prevNonSpace = lower;
       continue;
     }
@@ -357,7 +385,21 @@ function buildSyntaxPlugin(getEngine: () => InterleafEngine | null): Extension {
               const from = line.from + sp.from;
               const to = Math.min(line.to, line.from + sp.to);
               if (to > from) {
-                builder.add(from, to, Decoration.mark({ class: sp.cls }));
+                builder.add(
+                  from,
+                  to,
+                  Decoration.mark(
+                    sp.ref
+                      ? {
+                          class: sp.cls,
+                          attributes: {
+                            "data-il-ref": sp.ref,
+                            title: `Open ${engine.humanRefLabel(sp.ref)} in reader`,
+                          },
+                        }
+                      : { class: sp.cls },
+                  ),
+                );
               }
             }
           }
@@ -430,6 +472,7 @@ function buildCompletionSource(
 function buildLinter(
   getEngine: () => InterleafEngine | null,
   getActor: () => string,
+  readOnly = false,
 ): Extension {
   return linter(
     (view) => {
@@ -448,7 +491,10 @@ function buildLinter(
         const leadWs = line.text.length - line.text.trimStart().length;
         const from = Math.min(line.to, line.from + leadWs);
         const to = Math.max(from, line.to);
-        const fixed = diags.length <= 16 ? tryDiagnosticFix(engine, source, d.code, d.line, actor) : null;
+        const fixed =
+          !readOnly && diags.length <= 16
+            ? tryDiagnosticFix(engine, source, d.code, d.line, actor)
+            : null;
 
         out.push({
           from,
@@ -482,12 +528,14 @@ function buildLinter(
  * Strong's/Markdown/ref highlighting, caret-anchored Rust IntelliSense, and inline lint fixes.
  */
 export class RawLeafEditor {
+  readonly isReadOnly: boolean;
   private readonly rootEl: HTMLDivElement;
   private readonly view: EditorView;
 
   constructor(opts: RawLeafEditorOptions) {
+    this.isReadOnly = Boolean(opts.readOnly);
     this.rootEl = opts.container.createDiv({
-      cls: `markdown-source-view mod-cm6 interleaf-cm-host${opts.readableLineLength ? " is-readable-line-width" : ""}`,
+      cls: `markdown-source-view mod-cm6 interleaf-cm-host${opts.readableLineLength ? " is-readable-line-width" : ""}${this.isReadOnly ? " is-read-only" : ""}`,
     });
 
     const maybeStartCompletion = (view: EditorView): void => {
@@ -510,134 +558,147 @@ export class RawLeafEditor {
       }
     };
 
-    const extensions: Extension[] = [
-      history(),
-      EditorState.tabSize.of(2),
-      indentUnit.of("  "),
-      EditorView.lineWrapping,
-      highlightActiveLine(),
-      highlightSelectionMatches(),
-      buildSyntaxPlugin(opts.getEngine),
-      autocompletion({
-        override: [buildCompletionSource(opts.getEngine, opts.getActor)],
-        activateOnTyping: true,
-        activateOnTypingDelay: 35,
-        icons: false,
-        maxRenderedOptions: 14,
-        optionClass: (c) => (c.type?.startsWith("il-style-") ? `il-ac-opt ${c.type}` : "il-ac-opt"),
-      }),
-      buildLinter(opts.getEngine, opts.getActor),
-      keymap.of([
-        {
-          key: "Enter",
-          run: (view) => {
-            if (completionStatus(view.state) === "active") {
-              return acceptCompletion(view);
+    const extensions: Extension[] = this.isReadOnly
+      ? [
+          EditorState.tabSize.of(2),
+          EditorView.lineWrapping,
+          EditorState.readOnly.of(true),
+          EditorState.transactionFilter.of((tr) =>
+            tr.docChanged && !tr.annotation(EXTERNAL_SYNC) ? [] : tr,
+          ),
+          highlightSelectionMatches(),
+          buildSyntaxPlugin(opts.getEngine),
+          buildLinter(opts.getEngine, opts.getActor, true),
+          keymap.of([...searchKeymap]),
+        ]
+      : [
+          history(),
+          EditorState.tabSize.of(2),
+          indentUnit.of("  "),
+          EditorView.lineWrapping,
+          highlightActiveLine(),
+          highlightSelectionMatches(),
+          buildSyntaxPlugin(opts.getEngine),
+          autocompletion({
+            override: [buildCompletionSource(opts.getEngine, opts.getActor)],
+            activateOnTyping: true,
+            activateOnTypingDelay: 35,
+            icons: false,
+            maxRenderedOptions: 14,
+            optionClass: (c) => (c.type?.startsWith("il-style-") ? `il-ac-opt ${c.type}` : "il-ac-opt"),
+          }),
+          buildLinter(opts.getEngine, opts.getActor, false),
+          keymap.of([
+            {
+              key: "Enter",
+              run: (view) => {
+                if (completionStatus(view.state) === "active") {
+                  return acceptCompletion(view);
+                }
+                const sel = view.state.selection.main;
+                if (sel.from !== sel.to) return false;
+                const line = view.state.doc.lineAt(sel.head);
+                const col = sel.head - line.from;
+                const indent = computeSmartEnterIndent(
+                  line.text.slice(0, col),
+                  line.text.slice(col),
+                );
+                const insert = `\n${indent}`;
+                const nextPos = sel.head + insert.length;
+                view.dispatch({
+                  changes: { from: sel.from, to: sel.to, insert },
+                  selection: { anchor: nextPos },
+                  scrollIntoView: true,
+                });
+                maybeStartCompletion(view);
+                return true;
+              },
+            },
+            {
+              key: "Backspace",
+              run: (view) => {
+                const sel = view.state.selection.main;
+                if (sel.from !== sel.to) return false;
+                const line = view.state.doc.lineAt(sel.head);
+                const col = sel.head - line.from;
+                if (col >= 2 && /^ +$/.test(line.text.slice(0, col))) {
+                  const drop = col % 2 === 0 ? 2 : 1;
+                  const from = sel.head - drop;
+                  view.dispatch({
+                    changes: { from, to: sel.head, insert: "" },
+                    selection: { anchor: from },
+                    scrollIntoView: true,
+                  });
+                  maybeStartCompletion(view);
+                  return true;
+                }
+                return false;
+              },
+            },
+            {
+              key: "Tab",
+              preventDefault: true,
+              shift: (view) => {
+                const ok = indentLess(view);
+                if (ok) maybeStartCompletion(view);
+                return ok;
+              },
+              run: (view) => {
+                if (completionStatus(view.state) != null) return acceptCompletion(view);
+                const ok = indentMore(view);
+                if (ok) maybeStartCompletion(view);
+                return ok;
+              },
+            },
+            { key: "Alt-Space", run: startCompletion },
+            ...completionKeymap,
+            ...searchKeymap,
+            ...historyKeymap,
+            ...defaultKeymap,
+          ]),
+          EditorView.updateListener.of((update) => {
+            if (!update.docChanged) {
+              // Clicking or arrowing onto an empty block body line or indented statement slot
+              // wakes IntelliSense automatically whenever Rust has auto-recommendations
+              // (staying quiet inside `note:` prose, `:::` drafts, and after Escape dismissal).
+              if (update.selectionSet && completionStatus(update.state) == null) {
+                const sel = update.state.selection.main;
+                if (
+                  sel.head === sel.anchor &&
+                  update.state.doc.lineAt(sel.head).text.trim().length === 0
+                ) {
+                  maybeStartCompletion(update.view);
+                }
+              }
+              return;
             }
-            const sel = view.state.selection.main;
-            if (sel.from !== sel.to) return false;
-            const line = view.state.doc.lineAt(sel.head);
-            const col = sel.head - line.from;
-            const indent = computeSmartEnterIndent(
-              line.text.slice(0, col),
-              line.text.slice(col),
-            );
-            const insert = `\n${indent}`;
-            const nextPos = sel.head + insert.length;
-            view.dispatch({
-              changes: { from: sel.from, to: sel.to, insert },
-              selection: { anchor: nextPos },
-              scrollIntoView: true,
-            });
-            maybeStartCompletion(view);
-            return true;
-          },
-        },
-        {
-          key: "Backspace",
-          run: (view) => {
-            const sel = view.state.selection.main;
-            if (sel.from !== sel.to) return false;
-            const line = view.state.doc.lineAt(sel.head);
-            const col = sel.head - line.from;
-            if (col >= 2 && /^ +$/.test(line.text.slice(0, col))) {
-              const drop = col % 2 === 0 ? 2 : 1;
-              const from = sel.head - drop;
-              view.dispatch({
-                changes: { from, to: sel.head, insert: "" },
-                selection: { anchor: from },
-                scrollIntoView: true,
-              });
-              maybeStartCompletion(view);
-              return true;
-            }
-            return false;
-          },
-        },
-        {
-          key: "Tab",
-          preventDefault: true,
-          shift: (view) => {
-            const ok = indentLess(view);
-            if (ok) maybeStartCompletion(view);
-            return ok;
-          },
-          run: (view) => {
-            if (completionStatus(view.state) != null) return acceptCompletion(view);
-            const ok = indentMore(view);
-            if (ok) maybeStartCompletion(view);
-            return ok;
-          },
-        },
-        { key: "Alt-Space", run: startCompletion },
-        ...completionKeymap,
-        ...searchKeymap,
-        ...historyKeymap,
-        ...defaultKeymap,
-      ]),
-      EditorView.updateListener.of((update) => {
-        if (!update.docChanged) {
-          // Clicking or arrowing onto an empty block body line or indented statement slot
-          // wakes IntelliSense automatically whenever Rust has auto-recommendations
-          // (staying quiet inside `note:` prose, `:::` drafts, and after Escape dismissal).
-          if (update.selectionSet && completionStatus(update.state) == null) {
-            const sel = update.state.selection.main;
-            if (
-              sel.head === sel.anchor &&
-              update.state.doc.lineAt(sel.head).text.trim().length === 0
-            ) {
-              maybeStartCompletion(update.view);
-            }
-          }
-          return;
-        }
-        if (update.transactions.some((tr) => tr.annotation(EXTERNAL_SYNC))) return;
-        const text = update.state.doc.toString();
-        opts.onChange(text);
+            if (update.transactions.some((tr) => tr.annotation(EXTERNAL_SYNC))) return;
+            const text = update.state.doc.toString();
+            opts.onChange(text);
 
-        // CodeMirror's `activateOnTyping` skips non-word chars (`@`, `#`, `[`, `.`, space)
-        // and deletions onto indented statement slots; ask single-source Rust whether to wake.
-        const isTyping = update.transactions.some(
-          (tr) => tr.isUserEvent("input.type") || tr.isUserEvent("input.indent"),
-        );
-        const isDelete = update.transactions.some(
-          (tr) => tr.isUserEvent("delete.backward") || tr.isUserEvent("delete.forward"),
-        );
-        const sel = update.state.selection.main;
-        if (sel.head === sel.anchor && sel.head > 0) {
-          const prev = text[sel.head - 1];
-          if (isTyping && NON_WORD_TRIGGER_CHARS.has(prev)) {
-            maybeStartCompletion(update.view);
-          } else if (
-            isDelete &&
-            completionStatus(update.state) == null &&
-            update.state.doc.lineAt(sel.head).text.trim().length === 0
-          ) {
-            maybeStartCompletion(update.view);
-          }
-        }
-      }),
-    ];
+            // CodeMirror's `activateOnTyping` skips non-word chars (`@`, `#`, `[`, `.`, space)
+            // and deletions onto indented statement slots; ask single-source Rust whether to wake.
+            const isTyping = update.transactions.some(
+              (tr) => tr.isUserEvent("input.type") || tr.isUserEvent("input.indent"),
+            );
+            const isDelete = update.transactions.some(
+              (tr) => tr.isUserEvent("delete.backward") || tr.isUserEvent("delete.forward"),
+            );
+            const sel = update.state.selection.main;
+            if (sel.head === sel.anchor && sel.head > 0) {
+              const prev = text[sel.head - 1];
+              if (isTyping && NON_WORD_TRIGGER_CHARS.has(prev)) {
+                maybeStartCompletion(update.view);
+              } else if (
+                isDelete &&
+                completionStatus(update.state) == null &&
+                update.state.doc.lineAt(sel.head).text.trim().length === 0
+              ) {
+                maybeStartCompletion(update.view);
+              }
+            }
+          }),
+        ];
 
     if (opts.showLineNumbers) {
       extensions.unshift(lineNumbers());
@@ -649,6 +710,19 @@ export class RawLeafEditor {
     });
 
     this.view = new EditorView({ state, parent: this.rootEl });
+
+    if (opts.onRefClick) {
+      const onRefClick = opts.onRefClick;
+      this.rootEl.addEventListener("click", (ev) => {
+        const sel = typeof window !== "undefined" ? window.getSelection() : null;
+        if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) return;
+        const target = ev.target as HTMLElement | null;
+        const refEl = target?.closest?.("[data-il-ref]") as HTMLElement | null;
+        const canonical = refEl?.getAttribute("data-il-ref");
+        if (!canonical) return;
+        onRefClick(canonical, ev);
+      });
+    }
   }
 
   getValue(): string {

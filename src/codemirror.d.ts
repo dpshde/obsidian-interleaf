@@ -47,6 +47,15 @@ declare module "@codemirror/state" {
     readonly doc: Text;
     readonly selection: EditorSelection;
     static tabSize: { of(value: number): Extension };
+    static readOnly: { of(value: boolean): Extension };
+    static transactionFilter: {
+      of(
+        fn: (tr: {
+          readonly docChanged: boolean;
+          annotation<T>(type: unknown): T | undefined;
+        }) => unknown,
+      ): Extension;
+    };
     static create(config: { doc?: string; extensions?: Extension[] }): EditorState;
   }
 }

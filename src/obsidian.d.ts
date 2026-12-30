@@ -68,6 +68,7 @@ declare module "obsidian" {
     create(path: string, data: string): Promise<TFile>;
     createFolder(path: string): Promise<TFolder>;
     on(name: "modify", callback: (file: TAbstractFile) => unknown): EventRef;
+    on(name: "rename", callback: (file: TAbstractFile, oldPath: string) => unknown): EventRef;
   }
 
   export interface Workspace {
@@ -295,6 +296,8 @@ declare module "obsidian" {
 interface HTMLElement {
   empty(): void;
   addClass(...classes: string[]): void;
+  removeClass(...classes: string[]): void;
+  toggleClass(cls: string, force: boolean): void;
   setText(text: string): void;
   createDiv(o?: { cls?: string; text?: string; attr?: Record<string, string> }): HTMLDivElement;
   createSpan(o?: { cls?: string; text?: string; attr?: Record<string, string> }): HTMLSpanElement;
@@ -304,7 +307,7 @@ interface HTMLElement {
   ): HTMLElementTagNameMap[K];
   createEl(
     tag: string,
-    o?: { cls?: string; text?: string; attr?: Record<string, string> },
+    o?: { cls?: string; text?: string; attr?: Record<string, string>; type?: string; value?: string },
   ): HTMLElement;
 }
 
