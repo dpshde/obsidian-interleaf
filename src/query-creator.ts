@@ -560,7 +560,7 @@ export function mountQueryCreator(opts: MountQueryCreatorOptions): void {
 
   renderFilterBuilder();
   renderDynamic(false);
-  setTimeout(() => {
+  window.setTimeout(() => {
     qInput.focus();
     try {
       qInput.setSelectionRange(state.cursor, state.cursor);

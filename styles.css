@@ -25,13 +25,15 @@
 }
 
 .interleaf-workspace.is-split .interleaf-reader-pane {
-  flex: 0 0 50%;
+  flex: 0 0 var(--interleaf-split-basis, 50%);
 }
 
 .interleaf-reader-pane[hidden],
 .interleaf-source-pane[hidden],
 .interleaf-split-divider[hidden],
-.interleaf-raw-scope-bar[hidden] {
+.interleaf-raw-scope-bar[hidden],
+.view-header .view-action.interleaf-is-hidden,
+.interleaf-is-hidden {
   display: none;
 }
 
@@ -1704,14 +1706,12 @@ mark.il-hl-wash.is-ai-proposed {
 }
 
 .il-usfm-q1 {
-  padding-left: 1.4em;
-  text-indent: -0.8em;
+  padding-left: 0.8em;
   margin: 0.05em 0;
 }
 
 .il-usfm-q2 {
-  padding-left: 2.4em;
-  text-indent: -0.8em;
+  padding-left: 1.8em;
   margin: 0.05em 0;
 }
 

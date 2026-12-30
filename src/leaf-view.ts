@@ -516,11 +516,11 @@ export class LeafFileView extends TextFileView {
 
   private applySplitRatioStyle(): void {
     if (!this.readerPaneEl) return;
-    if (this.isSplitActive()) {
-      this.readerPaneEl.style.flexBasis = `${(this.splitRatio * 100).toFixed(2)}%`;
-    } else {
-      this.readerPaneEl.style.flexBasis = "";
-    }
+    this.readerPaneEl.setCssProps({
+      "--interleaf-split-basis": this.isSplitActive()
+        ? `${(this.splitRatio * 100).toFixed(2)}%`
+        : "",
+    });
   }
 
   private syncReadOnlyState(rerender: boolean): boolean {
@@ -575,7 +575,7 @@ export class LeafFileView extends TextFileView {
     for (const el of [this.copyActionEl, this.duplicateActionEl]) {
       if (!el) continue;
       el.hidden = !readOnly;
-      el.style.display = readOnly ? "" : "none";
+      el.toggleClass("interleaf-is-hidden", !readOnly);
       el.setAttribute("aria-hidden", String(!readOnly));
     }
     if (split) this.renderRawScopeBar();

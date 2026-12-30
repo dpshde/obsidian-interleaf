@@ -298,6 +298,8 @@ interface HTMLElement {
   addClass(...classes: string[]): void;
   removeClass(...classes: string[]): void;
   toggleClass(cls: string, force: boolean): void;
+  setCssProps(props: Record<string, string>): void;
+  setCssStyles(styles: Partial<CSSStyleDeclaration>): void;
   setText(text: string): void;
   createDiv(o?: { cls?: string; text?: string; attr?: Record<string, string> }): HTMLDivElement;
   createSpan(o?: { cls?: string; text?: string; attr?: Record<string, string> }): HTMLSpanElement;
