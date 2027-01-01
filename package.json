@@ -1,6 +1,6 @@
 {
   "name": "obsidian-interleaf",
-  "version": "0.20.3",
+  "version": "0.20.4",
   "description": "View, navigate, edit, and optionally sync .leaf Bible study annotations (highlights, margin notes, cross-references, chains, rules, and reading logs).",
   "license": "MIT",
   "type": "module",
@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "interleaf": "0.20.3"
+    "interleaf": "0.20.4"
   },
   "devDependencies": {
     "esbuild": "^0.25.0",
